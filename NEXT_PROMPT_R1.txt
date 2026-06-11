@@ -1,0 +1,15 @@
+R1 评测发现 7 个关键 bug，R2 必须全部修复：
+
+1) 通道 config schema 强校验：POST /channels 时 type=email 强制要求 email_config 非空且字段完整（host/port/user/pass/from）；type=webhook 强制要求 webhook_config 非空；类型与 config 必须一一匹配，webhook 带 email_config 必须 400 拒绝。
+
+2) 多通道 fanout 真正实现：processTask 对每个 recipient 遍历 tpl.ChannelIDs 列表里所有可用 channel（除去已 disabled 的），每个 channel 都尝试发送一次（应用对应 dedup + rate limit），单个 channel 成功不算整个 task 成功，task 整体成功 = 所有 channel 都成功或部分成功按 spec 行为处理；attempts 数组必须按 channel 维度记录。
+
+3) dedup 与重试互斥：dedup.CheckAndSet 只在 sender.Send() 返回 nil（实际发送成功）之后才记录，发送失败绝不能计入 dedup。修复后失败的 task 重试会真实触发下一轮 channel 调用，而不是被 dedup 跳过伪装成 sent。
+
+4) 失败 task 真正进死信：5 次重试都用完 → task.Status=dead，attempts 满 5 条，MoveToDeadLetter 调用后写盘 deadletter.json。channel_unavailable 失败触发 channel.DisableForDuration(5min)，disabled_until 必须被设置。
+
+5) /metrics middleware 修复：main.go 里 Use(func(c *fiber.Ctx) error {...}) 那个匿名函数，c.Method() 在 fasthttp 下有 buffer 复用问题，path 拼接错误。应改用 fiber's built-in middleware 或正确 capture c.Method() / c.Path() 到局部变量后再 Inc()。
+
+6) classifyError 字符串匹配改用 errors.Is 或专门的错误类型（不要 contains 拼字符串）。
+
+7) 修完后用 curl 重跑：单 channel 200 应 status=sent；单 channel 500 应 status=failed (5 次后) → dead，deadletter.json 含 1 条；多 channel fanout 模板 3 个 channel 都应被调用，mock 收到 hook200+hook500+hook429 各 ≥1 次。
