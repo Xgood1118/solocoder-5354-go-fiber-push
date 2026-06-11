@@ -1,0 +1,60 @@
+我们业务线有十几个推送通道（邮件、短信、微信公众号、企微 Webhook、钉钉机器人、App 推送、Slack 等等），每个业务方都自己接一遍特别乱，运营同学想做活动通知经常要挨个调。这次想做个统一的推送聚合服务，业务方调一个接口，剩下的事情后端搞定。技术栈用 Go 1.21 + Fiber v2（不是 gin，我们后端统一 Fiber 栈）、日志用 zap、配置用 viper、HTTP 客户端用 resty（统一超时和重试），不引数据库，推送任务在内存 + JSON 文件持久化，依赖不超过 10 个。
+
+通道（Channel）实体：id、类型（email/sms/webhook/im/app_push）、配置（每个类型不同：email 配 SMTP server + from + 密码；sms 配 provider=aliyun/tencent + access_key；webhook 配 URL + 签名密钥；im 配机器人 token；app_push 配 app_id + master_secret）、状态（active/disabled）、最近一次发送时间、累计发送/失败数。
+
+模板（Template）实体：id、名称、类型（transactional 事务通知/marketing 营销/both）、通道（哪些通道能发这个模板）、内容模板（Go text/template 语法，变量用 {{.var}} 引用）、变量 schema（声明这个模板需要哪些变量、类型、是否必填）。模板和通道是多对多关系。
+
+用户（Recipient）有 id、外部 user_id（业务方系统的用户标识）、邮箱、手机号、设备 token（多个，用数组）、IM 账号（飞书 user_id、钉钉 user_id、企微 user_id 这些）。一个用户可以配置多个接收通道，发送时按用户偏好选最合适的通道。
+
+推送任务（Task）有 id、模板 id、目标用户 id 列表、变量值（map[string]interface{}）、通道覆盖（可选，指定必须用哪些通道）、优先级（high/normal/low）、状态（pending/processing/sent/failed/dead）、重试次数、首次入队时间、最后更新时间、失败原因。
+
+业务流程：业务方调 POST /pushes 提交推送请求，body 带 template_id、recipients、variables、priority → 服务端把 Task 入队（按优先级三个 channel 分别：highQueue / normalQueue / lowQueue）→ worker goroutine 持续从队列里取任务 → 根据用户偏好和模板通道列表确定实际发送通道 → 用模板渲染内容（替换变量）→ 调用对应通道的发送函数 → 成功 Task 状态 sent，失败根据重试规则重试。
+
+频控规则是必须的：同一用户 1 分钟内同模板同内容只推一次（去重用 map<userId+templateId+contentHash, time> 缓存 1 分钟），防止接口被刷或者用户重复操作触发轰炸；每小时每用户最多 10 条通知（用 sliding window counter，内存里维护 hourly_count[userId]，超过就拒掉或者延迟到下个小时）。
+
+重试策略：失败后用指数退避重试，1s/5s/30s/2min/10min，最多 5 次。5 次还失败的任务进死信队列（dead_queue），管理员可以通过 GET /admin/deadletter 看，POST /admin/deadletter/{id}/replay 手动重放。死信任务单独存到 deadletter.json 文件。
+
+失败原因分类：通道不可用（标记这个 channel 为 disabled 一段时间，5 分钟内不再使用）、内容错误（模板渲染失败，标 dead 不重试）、用户不存在（标 dead 不重试）、限流（按 retry 规则重试）、其他（按 retry 规则重试）。
+
+worker 数量通过环境变量 WORKER_COUNT 配置默认 8 个 goroutine 并发跑。每个 worker 自己从 priority queue 里取任务，atomic 操作做负载均衡（用 work-stealing 简化版：每个 worker 优先取 high 队列，没有就 normal，没有就 low）。
+
+接口列表：业务方侧 POST /pushes 提交推送、GET /pushes/{id} 查状态、GET /pushes 列表（按时间/状态过滤）、POST /pushes/batch 批量提交。管理侧 POST /channels 新增通道、PATCH /channels/{id} 改通道状态、POST /templates 新增模板、GET /admin/deadletter 看死信、POST /admin/deadletter/{id}/replay 重放、GET /stats 看整体统计（成功率/各通道量/队列长度）。
+
+Go 项目结构：main.go、handlers/、services/（推送逻辑）、channels/（各通道发送实现）、queue/（内存优先级队列）、ratelimit/（频控）、retry/（重试和死信）、models/、config/。
+
+通道实现细节展开说下：
+- email：用 net/smtp 库发（标准库够用），SMTP 认证用 AUTH PLAIN。SMTP 配置（host、port、user、pass、from）从通道配置的 env 读。邮件内容用 mime/multipart 拼 HTML + 纯文本备选。
+- sms：阿里云和腾讯云的短信 API 都是 HTTPS REST，签名算法不同（阿里云用 v3 HMAC-SHA256，腾讯云用 TC3-HMAC-SHA256），每家写一个 sender 实现。发送记录日志（request_id、phone、template_id、status）。
+- webhook：用 resty 发 POST，body 是 JSON，header 带 X-Signature（HMAC 签名）和 X-Timestamp。对方返回 2xx 算成功，4xx/5xx 算失败（5xx 重试，4xx 直接 dead）。
+- im：飞书/钉钉/企微机器人都是 webhook + 签名机制。飞书签名用 HmacSHA256 + timestamp，钉钉用加签方式（secret 加到 URL），企微用加密消息。各家单独实现。
+- app_push：极光/友盟/个推等都是 HTTP API，类似 webhook 但要带 appKey/masterSecret 鉴权。
+
+模板渲染用 text/template 库：template.Parse(template_str) → template.Execute(buf, variables)。变量类型校验：模板 schema 里声明的 number 类型要校验传入是数字（int/float），string 类型要校验是字符串，缺失必填变量返回 422 错误。template 里支持 if/eq/range 这些基本动作就够了。
+
+频控的实现：dedup_cache 用 sync.Map 或者自己实现的 sharded map（按 userId 哈希到 32 个分片减少锁竞争），key = "{userId}:{templateId}:{contentHash}"，value = expire_at。检查时算 contentHash（SHA-256 of rendered content），命中且未过期就跳过（去重）。hourly_counter 用 token bucket 滑动窗口：每个用户维护一个环形数组 [60]int（每分钟一格），每次发推送时把当前分钟的格子 +1，统计时算过去 60 个格子的总和。
+
+队列实现：三个 channel 分别 highQueue、normalQueue、lowQueue 用 chan *Task（buffered 10000），worker 用 select 优先 high 再 normal 再 low。队列满的时候拒绝新任务（业务方拿到 429 让其重试）。任务状态变化用 atomic.Value 存 Task 引用，写日志和 metrics 的时候无锁读。
+
+重试和死信：每个 Task 维护 attempts []Attempt、next_retry_at。失败时算 backoff（1s/5s/30s/2min/10min），把 Task 放回对应优先级的队列。attempts 超 5 进死信队列（独立 channel），定期刷盘到 deadletter.json。Replay 接口把死信任务重新放回原优先级队列，attempts 重置 0。
+
+通道禁用：channel_disabled 字段带 disabled_until 时间戳（5 分钟内不用），发送失败重试时先检查这个。系统启动时所有通道 active，运行时根据发送结果自动 disable/re-enable。管理员可以 PATCH 强制改状态。
+
+具体发送流程（service.Send）：
+1) 查 Task 拿 template_id、recipients、variables
+2) load template 校验 variables 符合 schema
+3) 渲染内容（每个通道一份，模板可以指定不同通道的 content）
+4) 遍历 recipients：每个用户查 recipient 配置拿可用通道列表，和 template 允许通道求交集
+5) 频控检查（去重 + 每小时限制）
+6) 调对应通道 sender.Send(recipient, content)
+7) 成功 → Task.Sent
+8) 失败 → 分类（用户不存在、内容错、限流、通道错）→ 重试或 dead
+
+接口返回：POST /pushes 返回 {task_id, status: "pending"}，GET /pushes/{id} 返回当前 Task 完整状态（包含 attempts 历史、当前队列、错误原因）。批量提交 POST /pushes/batch 一次最多 100 个 Task，返回 {task_ids: [...], failed: [{index, reason}]}（部分失败不阻塞整体）。
+
+metrics：prometheus/client_golang 包（一个三方依赖）暴露 /metrics 给 Prometheus 抓。统计队列长度、worker 利用率、各通道成功率、平均延迟、频控命中数。
+
+依赖：fiber/v2、zap、viper、resty、prometheus/client_golang、google/uuid，加起来 6 个三方包，符合 ≤10。
+
+测试：channels 用 mock server（httptest）测，ratelimit 和 queue 写单元测试。集成测试不强求。
+
+部署：编译成单二进制，配置文件 config.yaml，敏感配置走环境变量。Docker 镜像 multi-stage build，最终镜像 alpine + 二进制 < 50MB。

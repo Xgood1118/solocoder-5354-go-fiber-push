@@ -1,0 +1,38 @@
+server:
+  host: 0.0.0.0
+  port: 8080
+  mode: release
+
+worker:
+  count: 8
+
+queue:
+  high_capacity: 10000
+  normal_capacity: 10000
+  low_capacity: 10000
+
+rate:
+  dedup_window_sec: 60
+  hourly_limit: 10
+
+retry:
+  max_retries: 5
+  backoff_secs:
+    - 1
+    - 5
+    - 30
+    - 120
+    - 600
+  channel_disable_sec: 300
+
+storage:
+  data_dir: ./data
+  deadletter_file: deadletter.json
+  channels_file: channels.json
+  templates_file: templates.json
+  recipients_file: recipients.json
+  sync_interval_sec: 30
+
+log:
+  level: info
+  format: json
