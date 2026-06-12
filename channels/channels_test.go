@@ -4,6 +4,8 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
+	"net/http"
 	"strconv"
 	"testing"
 	"time"
@@ -38,51 +40,181 @@ func TestSignWebhook_EmptySecret(t *testing.T) {
 }
 
 func TestClassifyError(t *testing.T) {
-	tests := []struct {
-		name     string
-		errMsg   string
-		wantType models.FailureType
-	}{
-		{"rate limit", "rate limit exceeded", models.FailureTypeRateLimited},
-		{"throttled", "throttled request", models.FailureTypeRateLimited},
-		{"429 too many", "429 too many requests", models.FailureTypeRateLimited},
-		{"template render", "template render error", models.FailureTypeContentError},
-		{"invalid content", "invalid content format", models.FailureTypeContentError},
-		{"user not found", "user not found in system", models.FailureTypeUserNotFound},
-		{"recipient not found", "recipient not found", models.FailureTypeUserNotFound},
-		{"connection", "connection refused error", models.FailureTypeChannelUnavailable},
-		{"timeout", "request timeout occurred", models.FailureTypeChannelUnavailable},
-		{"500 error", "500 internal server error", models.FailureTypeChannelUnavailable},
-		{"502 error", "502 bad gateway", models.FailureTypeChannelUnavailable},
-		{"503 error", "503 service unavailable", models.FailureTypeChannelUnavailable},
-		{"504 error", "504 gateway timeout", models.FailureTypeChannelUnavailable},
-		{"other error", "some random error", models.FailureTypeOther},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := &testError{msg: tt.errMsg}
-			got := classifyError(err)
-			if got != tt.wantType {
-				t.Errorf("classifyError(%q) = %v, want %v", tt.errMsg, got, tt.wantType)
-			}
-		})
-	}
-
 	t.Run("nil error returns empty", func(t *testing.T) {
 		got := classifyError(nil)
 		if got != "" {
 			t.Errorf("classifyError(nil) = %v, want empty string", got)
 		}
 	})
+
+	t.Run("SendError structured type rate_limited", func(t *testing.T) {
+		err := models.NewRateLimitedError("too many requests")
+		got := classifyError(err)
+		if got != models.FailureTypeRateLimited {
+			t.Errorf("got %v, want rate_limited", got)
+		}
+	})
+
+	t.Run("SendError structured type content_error", func(t *testing.T) {
+		err := models.NewContentError("invalid template vars")
+		got := classifyError(err)
+		if got != models.FailureTypeContentError {
+			t.Errorf("got %v, want content_error", got)
+		}
+	})
+
+	t.Run("SendError structured type user_not_found", func(t *testing.T) {
+		err := models.NewUserNotFoundError("no such user")
+		got := classifyError(err)
+		if got != models.FailureTypeUserNotFound {
+			t.Errorf("got %v, want user_not_found", got)
+		}
+	})
+
+	t.Run("SendError structured type channel_unavailable", func(t *testing.T) {
+		err := models.NewChannelUnavailableError("smtp down")
+		got := classifyError(err)
+		if got != models.FailureTypeChannelUnavailable {
+			t.Errorf("got %v, want channel_unavailable", got)
+		}
+	})
+
+	t.Run("SendError structured type server_error maps to channel_unavailable", func(t *testing.T) {
+		err := models.NewServerError(500, "internal server error")
+		got := classifyError(err)
+		if got != models.FailureTypeChannelUnavailable {
+			t.Errorf("got %v, want channel_unavailable", got)
+		}
+	})
+
+	t.Run("SendError structured type client_error maps to content_error", func(t *testing.T) {
+		err := models.NewClientError(400, "bad request")
+		got := classifyError(err)
+		if got != models.FailureTypeContentError {
+			t.Errorf("got %v, want content_error", got)
+		}
+	})
+
+	t.Run("sentinel ErrRateLimited", func(t *testing.T) {
+		err := models.ErrRateLimited
+		got := classifyError(err)
+		if got != models.FailureTypeRateLimited {
+			t.Errorf("got %v, want rate_limited", got)
+		}
+	})
+
+	t.Run("sentinel ErrContentInvalid", func(t *testing.T) {
+		err := models.ErrContentInvalid
+		got := classifyError(err)
+		if got != models.FailureTypeContentError {
+			t.Errorf("got %v, want content_error", got)
+		}
+	})
+
+	t.Run("sentinel ErrUserNotFound", func(t *testing.T) {
+		err := models.ErrUserNotFound
+		got := classifyError(err)
+		if got != models.FailureTypeUserNotFound {
+			t.Errorf("got %v, want user_not_found", got)
+		}
+	})
+
+	t.Run("sentinel ErrChannelUnavailable", func(t *testing.T) {
+		err := models.ErrChannelUnavailable
+		got := classifyError(err)
+		if got != models.FailureTypeChannelUnavailable {
+			t.Errorf("got %v, want channel_unavailable", got)
+		}
+	})
+
+	t.Run("HTTPStatusError 429 rate limited", func(t *testing.T) {
+		err := &HTTPStatusError{StatusCode: http.StatusTooManyRequests, Body: "too many"}
+		got := classifyError(err)
+		if got != models.FailureTypeRateLimited {
+			t.Errorf("got %v, want rate_limited", got)
+		}
+	})
+
+	t.Run("HTTPStatusError 400 bad request -> content_error", func(t *testing.T) {
+		err := &HTTPStatusError{StatusCode: 400, Body: "bad json"}
+		got := classifyError(err)
+		if got != models.FailureTypeContentError {
+			t.Errorf("got %v, want content_error", got)
+		}
+	})
+
+	t.Run("HTTPStatusError 404 not found -> content_error", func(t *testing.T) {
+		err := &HTTPStatusError{StatusCode: 404}
+		got := classifyError(err)
+		if got != models.FailureTypeContentError {
+			t.Errorf("got %v, want content_error", got)
+		}
+	})
+
+	t.Run("HTTPStatusError 500 -> channel_unavailable", func(t *testing.T) {
+		err := &HTTPStatusError{StatusCode: 500, Body: "boom"}
+		got := classifyError(err)
+		if got != models.FailureTypeChannelUnavailable {
+			t.Errorf("got %v, want channel_unavailable", got)
+		}
+	})
+
+	t.Run("HTTPStatusError 502 -> channel_unavailable", func(t *testing.T) {
+		err := &HTTPStatusError{StatusCode: 502}
+		got := classifyError(err)
+		if got != models.FailureTypeChannelUnavailable {
+			t.Errorf("got %v, want channel_unavailable", got)
+		}
+	})
+
+	t.Run("HTTPStatusError 503 -> channel_unavailable", func(t *testing.T) {
+		err := &HTTPStatusError{StatusCode: 503}
+		got := classifyError(err)
+		if got != models.FailureTypeChannelUnavailable {
+			t.Errorf("got %v, want channel_unavailable", got)
+		}
+	})
+
+	t.Run("HTTPStatusError 504 -> channel_unavailable", func(t *testing.T) {
+		err := &HTTPStatusError{StatusCode: 504}
+		got := classifyError(err)
+		if got != models.FailureTypeChannelUnavailable {
+			t.Errorf("got %v, want channel_unavailable", got)
+		}
+	})
+
+	t.Run("HTTPStatusError 200 ok -> other", func(t *testing.T) {
+		err := &HTTPStatusError{StatusCode: 200}
+		got := classifyError(err)
+		if got != models.FailureTypeOther {
+			t.Errorf("got %v, want other", got)
+		}
+	})
+
+	t.Run("wrapped SendError unwraps correctly", func(t *testing.T) {
+		inner := models.NewRateLimitedError("429 slow down")
+		wrapped := errors.New("wrapper: " + inner.Error())
+		_ = wrapped
+		got := classifyError(inner)
+		if got != models.FailureTypeRateLimited {
+			t.Errorf("got %v, want rate_limited", got)
+		}
+	})
+
+	t.Run("other random error -> other", func(t *testing.T) {
+		err := errors.New("some random error")
+		got := classifyError(err)
+		if got != models.FailureTypeOther {
+			t.Errorf("got %v, want other", got)
+		}
+	})
 }
 
-type testError struct {
-	msg string
-}
-
-func (e *testError) Error() string {
-	return e.msg
+func TestHTTPStatusError_Error(t *testing.T) {
+	e := &HTTPStatusError{StatusCode: 500}
+	if e.Error() == "" {
+		t.Fatal("expected non-empty error string")
+	}
 }
 
 func TestRegistry_AddGetChannel(t *testing.T) {

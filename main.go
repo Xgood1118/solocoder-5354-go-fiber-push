@@ -141,10 +141,14 @@ func main() {
 	app.Use(func(c *fiber.Ctx) error {
 		start := time.Now()
 		err := c.Next()
-		duration := time.Since(start)
+		_ = time.Since(start)
 		status := fmt.Sprintf("%d", c.Response().StatusCode())
-		httpRequestsTotal.WithLabelValues(c.Method(), c.Path(), status).Inc()
-		_ = duration
+		method := c.Method()
+		pathTemplate := c.Route().Path
+		if pathTemplate == "" {
+			pathTemplate = c.Path()
+		}
+		httpRequestsTotal.WithLabelValues(method, pathTemplate, status).Inc()
 		return err
 	})
 

@@ -2,6 +2,7 @@ package channels
 
 import (
 	"errors"
+	"net/http"
 	"sync"
 
 	"push-service/models"
@@ -145,36 +146,43 @@ func classifyError(err error) models.FailureType {
 	if err == nil {
 		return ""
 	}
-	errStr := err.Error()
-	if containsAny(errStr, "rate limit", "throttl", "429", "too many") {
+
+	var sendErr *models.SendError
+	if errors.As(err, &sendErr) {
+		return sendErr.Type
+	}
+
+	switch {
+	case errors.Is(err, models.ErrRateLimited):
 		return models.FailureTypeRateLimited
-	}
-	if containsAny(errStr, "render", "template", "invalid content", "content error") {
+	case errors.Is(err, models.ErrContentInvalid), errors.Is(err, models.ErrClientError):
 		return models.FailureTypeContentError
-	}
-	if containsAny(errStr, "user not found", "invalid user", "recipient not found") {
+	case errors.Is(err, models.ErrUserNotFound):
 		return models.FailureTypeUserNotFound
-	}
-	if containsAny(errStr, "connection", "timeout", "unavailable", "500", "502", "503", "504") {
+	case errors.Is(err, models.ErrChannelUnavailable), errors.Is(err, models.ErrServerError):
 		return models.FailureTypeChannelUnavailable
 	}
+
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) {
+		switch {
+		case statusErr.StatusCode == http.StatusTooManyRequests:
+			return models.FailureTypeRateLimited
+		case statusErr.StatusCode >= 400 && statusErr.StatusCode < 500:
+			return models.FailureTypeContentError
+		case statusErr.StatusCode >= 500:
+			return models.FailureTypeChannelUnavailable
+		}
+	}
+
 	return models.FailureTypeOther
 }
 
-func containsAny(s string, substrs ...string) bool {
-	for _, sub := range substrs {
-		if len(sub) <= len(s) && (s == sub || contains(s, sub)) {
-			return true
-		}
-	}
-	return false
+type HTTPStatusError struct {
+	StatusCode int
+	Body       string
 }
 
-func contains(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
+func (e *HTTPStatusError) Error() string {
+	return "http status " + string(rune('0'+e.StatusCode/100)) + "xx"
 }

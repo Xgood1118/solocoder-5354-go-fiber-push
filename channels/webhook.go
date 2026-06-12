@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"net/http"
 	"strconv"
 	"time"
 
@@ -31,7 +32,7 @@ func (s *WebhookSender) Type() models.ChannelType {
 
 func (s *WebhookSender) Send(channel *models.Channel, recipient *models.Recipient, subject, content string) error {
 	if channel.WebhookConfig == nil {
-		return fmt.Errorf("webhook config is nil")
+		return models.NewContentError("webhook config is nil")
 	}
 
 	cfg := channel.WebhookConfig
@@ -58,7 +59,7 @@ func (s *WebhookSender) Send(channel *models.Channel, recipient *models.Recipien
 		Post(cfg.URL)
 
 	if err != nil {
-		return fmt.Errorf("webhook request error: %w", err)
+		return models.NewChannelUnavailableError("webhook request error: " + err.Error())
 	}
 
 	statusCode := resp.StatusCode()
@@ -66,11 +67,15 @@ func (s *WebhookSender) Send(channel *models.Channel, recipient *models.Recipien
 		return nil
 	}
 
-	if statusCode >= 400 && statusCode < 500 {
-		return fmt.Errorf("webhook client error (4xx): status=%d body=%s", statusCode, resp.String())
+	if statusCode == http.StatusTooManyRequests {
+		return models.NewRateLimitedError("webhook rate limited (429)")
 	}
 
-	return fmt.Errorf("webhook server error (5xx): status=%d body=%s", statusCode, resp.String())
+	if statusCode >= 400 && statusCode < 500 {
+		return models.NewContentError(fmt.Sprintf("webhook client error: status=%d body=%s", statusCode, resp.String()))
+	}
+
+	return models.NewChannelUnavailableError(fmt.Sprintf("webhook server error: status=%d body=%s", statusCode, resp.String()))
 }
 
 func signWebhook(secret, timestamp, content string) string {

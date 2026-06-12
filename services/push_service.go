@@ -229,9 +229,9 @@ func (s *PushService) processTask(task *models.Task) {
 		go func(rid string) {
 			defer wg.Done()
 
-			result := s.sendToRecipient(tpl, task, rid)
+			recipientResults := s.sendToRecipient(tpl, task, rid)
 			mu.Lock()
-			results = append(results, result)
+			results = append(results, recipientResults...)
 			mu.Unlock()
 		}(recipientID)
 	}
@@ -239,13 +239,13 @@ func (s *PushService) processTask(task *models.Task) {
 	wg.Wait()
 	task.RecipientResults = results
 
-	successCount := 0
+	sentCount := 0
 	failedCount := 0
 	deadCount := 0
 	for _, r := range results {
 		switch r.Status {
 		case models.TaskStatusSent:
-			successCount++
+			sentCount++
 		case models.TaskStatusFailed:
 			failedCount++
 		case models.TaskStatusDead:
@@ -253,45 +253,61 @@ func (s *PushService) processTask(task *models.Task) {
 		}
 	}
 
-	if failedCount == 0 && deadCount == 0 {
+	if len(results) == 0 {
+		task.Status = models.TaskStatusFailed
+		task.FailureReason = "no recipient results generated"
+		s.stats.TotalFailed.Add(1)
+		s.dispatchAfterFailure(task, models.FailureTypeOther, "no recipient results generated")
+	} else if sentCount > 0 && failedCount == 0 && deadCount == 0 {
 		task.Status = models.TaskStatusSent
 		now := time.Now()
 		task.SentAt = &now
-		s.stats.TotalSent.Add(int64(successCount))
-	} else if successCount == 0 && deadCount > 0 && failedCount == 0 {
+		task.FailureReason = ""
+		task.FailureType = ""
+		s.stats.TotalSent.Add(int64(sentCount))
+	} else if sentCount == 0 && deadCount > 0 && failedCount == 0 {
 		task.Status = models.TaskStatusDead
 		s.stats.TotalDead.Add(int64(deadCount))
 		s.retryMgr.MoveToDeadLetter(task)
 	} else {
 		task.Status = models.TaskStatusFailed
-		s.stats.TotalFailed.Add(int64(failedCount))
-		if task.ShouldRetry() {
-			s.retryMgr.HandleFailure(task, models.FailureTypeOther, "partial failure", nil)
-		} else {
-			s.retryMgr.MoveToDeadLetter(task)
+		if failedCount > 0 {
+			s.stats.TotalFailed.Add(int64(failedCount))
 		}
+		s.stats.TotalDead.Add(int64(deadCount))
+		task.FailureReason = fmt.Sprintf("sent=%d failed=%d dead=%d", sentCount, failedCount, deadCount)
+		s.dispatchAfterFailure(task, models.FailureTypeOther, task.FailureReason)
 	}
 
 	task.UpdatedAt = time.Now()
 	s.store.UpdateTask(task)
 }
 
-func (s *PushService) sendToRecipient(tpl *models.Template, task *models.Task, recipientID string) models.RecipientResult {
-	result := models.RecipientResult{
-		RecipientID: recipientID,
-		Status:      models.TaskStatusFailed,
+func (s *PushService) dispatchAfterFailure(task *models.Task, failureType models.FailureType, reason string) {
+	if task.AttemptCount() >= task.MaxRetries {
+		s.retryMgr.MoveToDeadLetter(task)
+		return
 	}
+
+	s.retryMgr.HandleFailure(task, failureType, reason, nil)
+}
+
+func (s *PushService) sendToRecipient(tpl *models.Template, task *models.Task, recipientID string) []models.RecipientResult {
+	results := make([]models.RecipientResult, 0)
 
 	recipient, ok := s.store.GetRecipient(recipientID)
 	if !ok {
-		result.Status = models.TaskStatusDead
-		result.FailureType = models.FailureTypeUserNotFound
-		result.ErrorMsg = "recipient not found"
-		return result
+		results = append(results, models.RecipientResult{
+			RecipientID: recipientID,
+			Status:      models.TaskStatusDead,
+			FailureType: models.FailureTypeUserNotFound,
+			ErrorMsg:    "recipient not found",
+		})
+		return results
 	}
 
 	templateChannels := s.channelReg.GetChannelsByIDs(tpl.ChannelIDs)
-	availableChannels := make([]*models.Channel, 0)
+	availableChannels := make([]*models.Channel, 0, len(templateChannels))
 	for _, ch := range templateChannels {
 		if ch.IsAvailable() {
 			availableChannels = append(availableChannels, ch)
@@ -304,10 +320,13 @@ func (s *PushService) sendToRecipient(tpl *models.Template, task *models.Task, r
 	}
 
 	if len(availableChannels) == 0 {
-		result.Status = models.TaskStatusDead
-		result.FailureType = models.FailureTypeChannelUnavailable
-		result.ErrorMsg = "no available channels"
-		return result
+		results = append(results, models.RecipientResult{
+			RecipientID: recipientID,
+			Status:      models.TaskStatusDead,
+			FailureType: models.FailureTypeChannelUnavailable,
+			ErrorMsg:    "no available channels",
+		})
+		return results
 	}
 
 	preferredChannelIDs := recipient.GetPreferredChannels(channelIDs(availableChannels))
@@ -316,28 +335,48 @@ func (s *PushService) sendToRecipient(tpl *models.Template, task *models.Task, r
 		preferredChannels = availableChannels
 	}
 
-	for _, ch := range preferredChannels {
+	finalChannels := preferredChannels
+	if len(task.ChannelOverrides) > 0 {
+		finalChannels = availableChannels
+	}
+
+	channelResults := make(map[string]models.RecipientResult)
+	anySuccess := false
+
+	for _, ch := range finalChannels {
 		if !ch.IsAvailable() {
 			continue
 		}
 
+		r := models.RecipientResult{
+			RecipientID: recipientID,
+			Status:      models.TaskStatusFailed,
+			ChannelID:   ch.ID,
+			ChannelType: ch.Type,
+		}
+
 		channelContent := tpl.GetContentForChannel(ch.ID)
 		if channelContent == nil {
+			r.Status = models.TaskStatusDead
+			r.FailureType = models.FailureTypeContentError
+			r.ErrorMsg = "no content template for channel: " + ch.ID
+			channelResults[ch.ID] = r
 			continue
 		}
 
 		renderedContent, err := renderTemplate(channelContent.Content, task.Variables)
 		if err != nil {
-			result.Status = models.TaskStatusDead
-			result.FailureType = models.FailureTypeContentError
-			result.ErrorMsg = "template render error: " + err.Error()
-			return result
+			r.Status = models.TaskStatusDead
+			r.FailureType = models.FailureTypeContentError
+			r.ErrorMsg = "template render error: " + err.Error()
+			channelResults[ch.ID] = r
+			continue
 		}
 
 		renderedSubject := channelContent.Subject
 		if renderedSubject != "" {
-			if s, err := renderTemplate(channelContent.Subject, task.Variables); err == nil {
-				renderedSubject = s
+			if subj, err := renderTemplate(channelContent.Subject, task.Variables); err == nil {
+				renderedSubject = subj
 			}
 		}
 
@@ -347,50 +386,54 @@ func (s *PushService) sendToRecipient(tpl *models.Template, task *models.Task, r
 		}
 		if !allowed {
 			s.stats.TotalDedupHit.Add(1)
-			result.Status = models.TaskStatusSent
-			result.ChannelID = ch.ID
-			result.ChannelType = ch.Type
-			result.ErrorMsg = "dedup skipped"
-			return result
+			r.Status = models.TaskStatusSent
+			r.ErrorMsg = "dedup skipped"
+			anySuccess = true
+			channelResults[ch.ID] = r
+			continue
 		}
 
 		if !s.hourlyLimit.CheckAndIncrement(recipient.ID) {
 			s.stats.TotalRateHit.Add(1)
-			result.FailureType = models.FailureTypeRateLimited
-			result.ErrorMsg = "hourly rate limit exceeded"
+			r.FailureType = models.FailureTypeRateLimited
+			r.ErrorMsg = "hourly rate limit exceeded"
+			channelResults[ch.ID] = r
 			continue
 		}
 
 		sendResult := s.channelReg.Send(ch.ID, recipient, renderedSubject, renderedContent)
 		if sendResult.Success {
-			result.Status = models.TaskStatusSent
-			result.ChannelID = ch.ID
-			result.ChannelType = ch.Type
+			r.Status = models.TaskStatusSent
 			now := time.Now()
 			ch.LastSentAt = &now
 			ch.TotalSent++
-			s.channelReg.UpdateChannel(ch)
-			return result
+			anySuccess = true
+		} else {
+			ch.TotalFailed++
+			r.FailureType = sendResult.FailureType
+			if sendResult.Err != nil {
+				r.ErrorMsg = sendResult.Err.Error()
+			}
+			if sendResult.FailureType == models.FailureTypeContentError {
+				r.Status = models.TaskStatusDead
+			}
 		}
-
-		ch.TotalFailed++
 		s.channelReg.UpdateChannel(ch)
-
-		result.FailureType = sendResult.FailureType
-		result.ErrorMsg = sendResult.Err.Error()
-		result.ChannelID = ch.ID
-		result.ChannelType = ch.Type
-
-		if sendResult.FailureType == models.FailureTypeContentError {
-			result.Status = models.TaskStatusDead
-			return result
-		}
-		if sendResult.FailureType == models.FailureTypeChannelUnavailable {
-			continue
-		}
+		channelResults[ch.ID] = r
 	}
 
-	return result
+	for _, r := range channelResults {
+		results = append(results, r)
+	}
+
+	if anySuccess && len(results) == 0 {
+		results = append(results, models.RecipientResult{
+			RecipientID: recipientID,
+			Status:      models.TaskStatusSent,
+		})
+	}
+
+	return results
 }
 
 func channelIDs(channels []*models.Channel) []string {

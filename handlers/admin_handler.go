@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -61,6 +62,13 @@ func (h *AdminHandler) CreateChannel(c *fiber.Ctx) error {
 		})
 	}
 
+	channelType := models.ChannelType(req.Type)
+	if err := validateChannelConfig(channelType, &req); err != nil {
+		return c.Status(http.StatusBadRequest).JSON(fiber.Map{
+			"error": err.Error(),
+		})
+	}
+
 	status := models.ChannelStatus(req.Status)
 	if status == "" {
 		status = models.ChannelStatusActive
@@ -68,7 +76,7 @@ func (h *AdminHandler) CreateChannel(c *fiber.Ctx) error {
 
 	channel := &models.Channel{
 		ID:            uuid.New().String(),
-		Type:          models.ChannelType(req.Type),
+		Type:          channelType,
 		Name:          req.Name,
 		Status:        status,
 		EmailConfig:   req.EmailConfig,
@@ -90,6 +98,57 @@ func (h *AdminHandler) CreateChannel(c *fiber.Ctx) error {
 	}
 
 	return c.Status(http.StatusCreated).JSON(channel)
+}
+
+func validateChannelConfig(t models.ChannelType, req *CreateChannelRequest) error {
+	switch t {
+	case models.ChannelTypeEmail:
+		if req.EmailConfig == nil {
+			return fmt.Errorf("email type requires email_config")
+		}
+		if req.EmailConfig.Host == "" || req.EmailConfig.Port == 0 ||
+			req.EmailConfig.User == "" || req.EmailConfig.Pass == "" || req.EmailConfig.From == "" {
+			return fmt.Errorf("email_config requires host, port, user, pass, from")
+		}
+	case models.ChannelTypeSMS:
+		if req.SMSConfig == nil {
+			return fmt.Errorf("sms type requires sms_config")
+		}
+		if req.SMSConfig.Provider == "" || req.SMSConfig.AccessKey == "" || req.SMSConfig.SecretKey == "" {
+			return fmt.Errorf("sms_config requires provider, access_key, secret_key")
+		}
+		if req.SMSConfig.Provider != "aliyun" && req.SMSConfig.Provider != "tencent" {
+			return fmt.Errorf("sms_config provider must be aliyun or tencent")
+		}
+	case models.ChannelTypeWebhook:
+		if req.WebhookConfig == nil {
+			return fmt.Errorf("webhook type requires webhook_config")
+		}
+		if req.WebhookConfig.URL == "" {
+			return fmt.Errorf("webhook_config requires url")
+		}
+	case models.ChannelTypeIM:
+		if req.IMConfig == nil {
+			return fmt.Errorf("im type requires im_config")
+		}
+		if req.IMConfig.Provider == "" || req.IMConfig.Token == "" {
+			return fmt.Errorf("im_config requires provider, token")
+		}
+		validProviders := map[string]bool{"feishu": true, "dingtalk": true, "wecom": true}
+		if !validProviders[req.IMConfig.Provider] {
+			return fmt.Errorf("im_config provider must be feishu, dingtalk or wecom")
+		}
+	case models.ChannelTypeAppPush:
+		if req.AppPushConfig == nil {
+			return fmt.Errorf("app_push type requires app_push_config")
+		}
+		if req.AppPushConfig.Provider == "" || req.AppPushConfig.AppID == "" || req.AppPushConfig.MasterSecret == "" {
+			return fmt.Errorf("app_push_config requires provider, app_id, master_secret")
+		}
+	default:
+		return fmt.Errorf("unknown channel type: %s", t)
+	}
+	return nil
 }
 
 type UpdateChannelStatusRequest struct {
